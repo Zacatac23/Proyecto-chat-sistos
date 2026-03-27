@@ -39,11 +39,19 @@ pthread_mutex_t  mutex_lista  = PTHREAD_MUTEX_INITIALIZER;
    Helpers
    ───────────────────────────────────────────── */
 
-/* Envía un ChatPacket completo por un socket */
+/* Envía un ChatPacket completo por un socket (loop para envíos parciales) */
 static int enviar_pkt(int fd, ChatPacket *pkt)
 {
-    ssize_t sent = send(fd, pkt, sizeof(ChatPacket), 0);
-    return (sent == sizeof(ChatPacket)) ? 0 : -1;
+    size_t  total   = sizeof(ChatPacket);
+    size_t  enviado = 0;
+    char   *ptr     = (char *)pkt;
+
+    while (enviado < total) {
+        ssize_t n = send(fd, ptr + enviado, total - enviado, 0);
+        if (n <= 0) return -1;
+        enviado += (size_t)n;
+    }
+    return 0;
 }
 
 /* Construye y envía un paquete OK */
@@ -83,12 +91,18 @@ static void broadcast_disconnect(const char *username)
     strncpy(pkt.payload, username, 956);
     pkt.payload_len = (uint16_t)strlen(pkt.payload);
 
+    /* Copiar fds bajo el mutex; enviar fuera para no bloquear otros hilos */
+    int fds[MAX_CLIENTS];
+    int count = 0;
     pthread_mutex_lock(&mutex_lista);
     for (int i = 0; i < num_clientes; i++) {
         if (lista[i].activo && strcmp(lista[i].username, username) != 0)
-            enviar_pkt(lista[i].sockfd, &pkt);
+            fds[count++] = lista[i].sockfd;
     }
     pthread_mutex_unlock(&mutex_lista);
+
+    for (int i = 0; i < count; i++)
+        enviar_pkt(fds[i], &pkt);
 }
 
 /* Broadcast CMD_MSG a TODOS los clientes activos (incluyendo remitente) */
@@ -102,12 +116,18 @@ static void broadcast_msg(const char *from, const char *msg)
     strncpy(pkt.payload, msg, 956);
     pkt.payload_len = (uint16_t)strlen(pkt.payload);
 
+    /* Copiar fds bajo el mutex; enviar fuera para no bloquear otros hilos */
+    int fds[MAX_CLIENTS];
+    int count = 0;
     pthread_mutex_lock(&mutex_lista);
     for (int i = 0; i < num_clientes; i++) {
         if (lista[i].activo)
-            enviar_pkt(lista[i].sockfd, &pkt);
+            fds[count++] = lista[i].sockfd;
     }
     pthread_mutex_unlock(&mutex_lista);
+
+    for (int i = 0; i < count; i++)
+        enviar_pkt(fds[i], &pkt);
 }
 
 /* Elimina al cliente de la lista (debe llamarse con mutex tomado) */
@@ -135,6 +155,11 @@ static void *inactivity_thread(void *arg)
         sleep(10);
         time_t now = time(NULL);
 
+        /* Recopilar los fd e info de los que pasaron a INACTIVE bajo el mutex */
+        int    fds[MAX_CLIENTS];
+        char   nombres[MAX_CLIENTS][32];
+        int    count = 0;
+
         pthread_mutex_lock(&mutex_lista);
         for (int i = 0; i < num_clientes; i++) {
             if (!lista[i].activo) continue;
@@ -143,21 +168,26 @@ static void *inactivity_thread(void *arg)
             double diff = difftime(now, lista[i].ultimo_mensaje);
             if (diff >= INACTIVITY_TIMEOUT) {
                 strncpy(lista[i].status, STATUS_INACTIVO, 15);
-
-                /* Notificar al cliente */
-                ChatPacket pkt;
-                memset(&pkt, 0, sizeof(pkt));
-                pkt.command = CMD_MSG;
-                strncpy(pkt.sender, "SERVER", 31);
-                strncpy(pkt.target, lista[i].username, 31);
-                strncpy(pkt.payload, "Tu status cambió a INACTIVE", 956);
-                pkt.payload_len = (uint16_t)strlen(pkt.payload);
-                enviar_pkt(lista[i].sockfd, &pkt);
-
-                printf("[INACTIVITY] %s → INACTIVE\n", lista[i].username);
+                fds[count]    = lista[i].sockfd;
+                strncpy(nombres[count], lista[i].username, 31);
+                nombres[count][31] = '\0';
+                count++;
             }
         }
         pthread_mutex_unlock(&mutex_lista);
+
+        /* Notificar fuera del mutex para no bloquear otros hilos */
+        for (int i = 0; i < count; i++) {
+            ChatPacket pkt;
+            memset(&pkt, 0, sizeof(pkt));
+            pkt.command = CMD_MSG;
+            strncpy(pkt.sender, "SERVER", 31);
+            strncpy(pkt.target, nombres[i], 31);
+            strncpy(pkt.payload, "Tu status cambió a INACTIVE", 956);
+            pkt.payload_len = (uint16_t)strlen(pkt.payload);
+            enviar_pkt(fds[i], &pkt);
+            printf("[INACTIVITY] %s → INACTIVE\n", nombres[i]);
+        }
     }
     return NULL;
 }

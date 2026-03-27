@@ -39,8 +39,16 @@ static volatile int running = 1;
 
 static int enviar_pkt(ChatPacket *pkt)
 {
-    ssize_t n = send(sockfd, pkt, sizeof(ChatPacket), 0);
-    return (n == sizeof(ChatPacket)) ? 0 : -1;
+    size_t  total   = sizeof(ChatPacket);
+    size_t  enviado = 0;
+    char   *ptr     = (char *)pkt;
+
+    while (enviado < total) {
+        ssize_t n = send(sockfd, ptr + enviado, total - enviado, 0);
+        if (n <= 0) return -1;
+        enviado += (size_t)n;
+    }
+    return 0;
 }
 
 static void cmd_broadcast(const char *msg)
@@ -263,6 +271,7 @@ static void process_input(char *line)
 
     } else if (strcmp(line, "/exit") == 0) {
         cmd_logout();
+        usleep(200000);  /* 200 ms: da tiempo al hilo receptor para mostrar CMD_OK */
         running = 0;
 
     } else if (line[0] == '/') {
